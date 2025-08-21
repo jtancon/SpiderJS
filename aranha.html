@@ -1,0 +1,454 @@
+<!DOCTYPE html>
+<html>
+<head>
+  <title>Simulação de Aranha</title>
+  <style>
+    body {
+      margin: 0;
+      overflow: hidden;
+      background-color: rgb(255, 255, 255);
+    }
+    canvas {
+      display: block;
+    }
+  </style>
+</head>
+<body>
+  <script>
+    // --- Gerenciamento de Entrada (Teclado e Mouse) ---
+    var Input = {
+      keys: [],
+      mouse: {
+        left: false,
+        right: false,
+        middle: false,
+        x: 0,
+        y: 0
+      }
+    };
+    for (var i = 0; i < 230; i++) {
+      Input.keys.push(false);
+    }
+    document.addEventListener("keydown", function(event) {
+      Input.keys[event.keyCode] = true;
+    });
+    document.addEventListener("keyup", function(event) {
+      Input.keys[event.keyCode] = false;
+    });
+    document.addEventListener("mousedown", function(event) {
+        // Usa '===' para comparação estrita
+      if (event.button === 0) {
+        Input.mouse.left = true;
+      }
+      if (event.button === 1) {
+        Input.mouse.middle = true;
+      }
+      if (event.button === 2) {
+        Input.mouse.right = true;
+      }
+    });
+    document.addEventListener("mouseup", function(event) {
+      if (event.button === 0) {
+        Input.mouse.left = false;
+      }
+      if (event.button === 1) {
+        Input.mouse.middle = false;
+      }
+      if (event.button === 2) {
+        Input.mouse.right = false;
+      }
+    });
+    document.addEventListener("mousemove", function(event) {
+      Input.mouse.x = event.clientX;
+      Input.mouse.y = event.clientY;
+    });
+
+    // --- Configuração do Canvas ---
+    var canvas = document.createElement("canvas");
+    document.body.appendChild(canvas);
+    canvas.width = window.innerWidth;
+    canvas.height = window.innerHeight;
+    var ctx = canvas.getContext("2d");
+
+    window.addEventListener('resize', () => {
+        canvas.width = window.innerWidth;
+        canvas.height = window.innerHeight;
+    });
+
+    // --- Classes Principais ---
+
+    /**
+     * Representa um único segmento do corpo de uma criatura.
+     * Conectado a um pai e pode ter múltiplos filhos.
+     */
+    class Segment {
+      constructor(parent, size, angle, range, stiffness) {
+        this.isSegment = true;
+        this.parent = parent; // Segmento ao qual este está conectado
+        if (typeof parent.children == "object") {
+          parent.children.push(this);
+        }
+        this.children = []; // Segmentos conectados a este segmento
+        this.size = size; // Distância do pai
+        this.relAngle = angle; // Ângulo relativo ao pai
+        this.defAngle = angle; // Ângulo padrão relativo ao pai
+        this.absAngle = parent.absAngle + angle; // Ângulo relativo ao eixo x
+        this.range = range; // Diferença entre os ângulos máximo e mínimo
+        this.stiffness = stiffness; // Quão próximo ele se conforma ao ângulo padrão
+        this.updateRelative(false, true);
+      }
+
+      /**
+       * Atualiza a posição e o ângulo do segmento com base em seu pai.
+       * @param {boolean} iter - Se deve atualizar recursivamente os filhos.
+       * @param {boolean} flex - Se deve aplicar restrições de rigidez e alcance.
+       */
+      updateRelative(iter, flex) {
+        // Normaliza o ângulo relativo para estar dentro de -PI a PI do ângulo padrão
+        this.relAngle = this.relAngle - 2 * Math.PI * Math.floor((this.relAngle - this.defAngle) / (2 * Math.PI) + 0.5);
+        
+        if (flex) {
+          // Aplica rigidez e restrições de alcance ao ângulo
+          this.relAngle = Math.min(
+            this.defAngle + this.range / 2,
+            Math.max(
+              this.defAngle - this.range / 2,
+              (this.relAngle - this.defAngle) / this.stiffness + this.defAngle
+            )
+          );
+        }
+
+        // Calcula o ângulo e a posição absolutos
+        this.absAngle = this.parent.absAngle + this.relAngle;
+        this.x = this.parent.x + Math.cos(this.absAngle) * this.size;
+        this.y = this.parent.y + Math.sin(this.absAngle) * this.size;
+
+        // Atualiza recursivamente os filhos, se especificado
+        if (iter) {
+          for (var i = 0; i < this.children.length; i++) {
+            this.children[i].updateRelative(iter, flex);
+          }
+        }
+      }
+
+      /**
+       * Desenha o segmento no canvas.
+       * @param {boolean} iter - Se deve desenhar recursivamente os filhos.
+       */
+      draw(iter) {
+        ctx.beginPath();
+        ctx.moveTo(this.parent.x, this.parent.y);
+        ctx.lineTo(this.x, this.y);
+        ctx.stroke();
+        if (iter) {
+          for (var i = 0; i < this.children.length; i++) {
+            this.children[i].draw(true);
+          }
+        }
+      }
+    }
+
+    /**
+     * Sistema de cinemática inversa para controlar um membro (uma cadeia de segmentos).
+     */
+    class LimbSystem {
+      constructor(end, length, speed, creature) {
+        this.end = end; // O segmento final do membro
+        this.length = Math.max(1, length); // Número de segmentos no membro
+        this.creature = creature;
+        this.speed = speed;
+        creature.systems.push(this);
+        this.nodes = []; // Segmentos que compõem este sistema de membro
+
+        // Percorre de volta do final para construir a cadeia de nós do membro
+        var node = end;
+        for (var i = 0; i < length; i++) {
+          this.nodes.unshift(node);
+          node = node.parent;
+          if (!node.isSegment) {
+            this.length = i + 1;
+            break;
+          }
+        }
+        this.hip = this.nodes[0].parent; // O ponto de conexão do membro
+      }
+
+      /**
+       * Move a ponta do membro para uma coordenada (x, y) alvo.
+       * @param {number} x - Coordenada X do alvo.
+       * @param {number} y - Coordenada Y do alvo.
+       */
+      moveTo(x, y) {
+        this.nodes[0].updateRelative(true, true);
+        var dist = Math.sqrt((x - this.end.x) ** 2 + (y - this.end.y) ** 2);
+        var len = Math.max(0, dist - this.speed);
+
+        // Algoritmo FABRIK (Forward And Backward Reaching Inverse Kinematics)
+        // Estende o membro em direção ao alvo
+        for (var i = this.nodes.length - 1; i >= 0; i--) {
+          var node = this.nodes[i];
+          var ang = Math.atan2(node.y - y, node.x - x);
+          node.x = x + len * Math.cos(ang);
+          node.y = y + len * Math.sin(ang);
+          x = node.x;
+          y = node.y;
+          len = node.size;
+        }
+
+        // Reajusta os ângulos dos nós com base em suas novas posições
+        for (var i = 0; i < this.nodes.length; i++) {
+          var node = this.nodes[i];
+          node.absAngle = Math.atan2(
+            node.y - node.parent.y,
+            node.x - node.parent.x
+          );
+          node.relAngle = node.absAngle - node.parent.absAngle;
+          // Atualiza outros filhos que não fazem parte deste sistema de membro
+          for (var ii = 0; ii < node.children.length; ii++) {
+            var childNode = node.children[ii];
+            if (!this.nodes.includes(childNode)) {
+              childNode.updateRelative(true, false);
+            }
+          }
+        }
+      }
+    }
+
+    /**
+     * Um sistema de membro especializado para pernas, que lida com o passo.
+     */
+    class LegSystem extends LimbSystem {
+      constructor(end, length, speed, creature) {
+        super(end, length, speed, creature);
+        this.goalX = end.x;
+        this.goalY = end.y;
+        this.step = 0; // 0: parado, 1: movendo para um novo ponto de apoio
+
+        // Calcula o alcance e o ângulo de balanço da perna para um passo natural
+        this.reach = 0.9 * Math.sqrt((this.end.x - this.hip.x) ** 2 + (this.end.y - this.hip.y) ** 2);
+        var relAngle = this.creature.absAngle - Math.atan2(this.end.y - this.hip.y, this.end.x - this.hip.x);
+        relAngle -= 2 * Math.PI * Math.floor(relAngle / (2 * Math.PI) + 0.5);
+        this.swing = -relAngle + (2 * (relAngle < 0) - 1) * Math.PI / 2;
+        this.swingOffset = this.creature.absAngle - this.hip.absAngle;
+      }
+
+      /**
+       * Atualiza a posição da perna e a lógica de passo.
+       */
+      update() {
+        this.moveTo(this.goalX, this.goalY);
+        
+        if (this.step === 0) { // Se a perna está parada
+          var dist = Math.sqrt((this.end.x - this.goalX) ** 2 + (this.end.y - this.goalY) ** 2);
+          // Se a perna foi arrastada muito longe, inicie um novo passo
+          if (dist > this.reach / 1.5) { // Aumenta o 'alcance' antes de dar um passo
+            this.step = 1;
+            // Define um novo objetivo para o pé
+            this.goalX = this.hip.x + this.reach * Math.cos(this.swing + this.hip.absAngle + this.swingOffset) + (2 * Math.random() - 1) * this.reach / 3;
+            this.goalY = this.hip.y + this.reach * Math.sin(this.swing + this.hip.absAngle + this.swingOffset) + (2 * Math.random() - 1) * this.reach / 3;
+          }
+        } else if (this.step === 1) { // Se a perna está se movendo
+            var distToGoal = Math.sqrt((this.end.x - this.goalX) ** 2 + (this.end.y - this.goalY) ** 2);
+            // Se a perna alcançou seu objetivo, pare
+            if(distToGoal < this.speed){
+                this.step = 0;
+            }
+        }
+      }
+    }
+
+    /**
+     * A criatura principal, que gerencia o movimento geral e contém todos os segmentos.
+     */
+    class Creature {
+      constructor(x, y, angle, speed) {
+        this.x = x;
+        this.y = y;
+        this.absAngle = angle;
+        this.speed = speed; // Velocidade de movimento fixa
+        this.turnSpeed = 0.05; // Fator de suavização da rotação
+        this.moveThreshold = 20; // Distância mínima para o alvo para começar a se mover
+        this.children = []; // Segmentos diretamente conectados
+        this.systems = []; // Sistemas de membros (pernas, etc.)
+      }
+
+      /**
+       * Lógica principal de atualização para a criatura seguir um alvo.
+       * @param {number} x - Coordenada X do alvo.
+       * @param {number} y - Coordenada Y do alvo.
+       */
+      follow(x, y) {
+        var dist = Math.sqrt((this.x - x) ** 2 + (this.y - y) ** 2);
+        var angle = Math.atan2(y - this.y, x - this.x);
+
+        // --- Rotação Suave ---
+        var angleDifference = this.absAngle - angle;
+        // Normaliza a diferença de ângulo para o caminho mais curto
+        angleDifference -= 2 * Math.PI * Math.floor(angleDifference / (2 * Math.PI) + 0.5); 
+        // Vira suavemente em direção ao alvo
+        this.absAngle -= angleDifference * this.turnSpeed;
+
+        // --- Movimento de Velocidade Fixa ---
+        // Move-se para frente a uma velocidade constante se estiver longe o suficiente
+        if (dist > this.moveThreshold) {
+            // Ajusta a velocidade com base em quantas pernas estão no chão para simular esforço
+            var groundedLegs = 0;
+            for (var i = 0; i < this.systems.length; i++) {
+                if (this.systems[i].step == 0) groundedLegs++;
+            }
+            var speedModifier = groundedLegs / this.systems.length;
+
+            this.x += this.speed * speedModifier * Math.cos(this.absAngle);
+            this.y += this.speed * speedModifier * Math.sin(this.absAngle);
+        }
+        
+        // Atualiza todos os segmentos e sistemas de membros filhos
+        for (var i = 0; i < this.children.length; i++) {
+          this.children[i].updateRelative(true, true);
+        }
+        for (var i = 0; i < this.systems.length; i++) {
+          this.systems[i].update(x, y);
+        }
+        
+        this.draw(true);
+      }
+
+      /**
+       * Desenha a criatura e todos os seus segmentos.
+       * @param {boolean} iter - Se deve desenhar recursivamente os filhos.
+       */
+      draw(iter) {
+        ctx.strokeStyle = 'black';
+        ctx.fillStyle = 'black';
+        ctx.lineWidth = 5;
+
+        var r = 15; // Raio do corpo principal
+        ctx.beginPath();
+        ctx.arc(this.x, this.y, r, 0, 2 * Math.PI);
+        ctx.fill();
+        ctx.stroke();
+        if (iter) {
+          for (var i = 0; i < this.children.length; i++) {
+            this.children[i].draw(true);
+          }
+        }
+      }
+    }
+
+    // --- Configuração e Animação ---
+    var critter;
+
+    /**
+     * Desenha um fundo de teia de aranha.
+     */
+    function drawWebBackground() {
+        const centerX = canvas.width / 2;
+        const centerY = canvas.height / 2;
+        const numLines = 16; // Número de linhas radiais
+        const numRings = 8;  // Número de anéis concêntricos
+
+        ctx.strokeStyle = 'rgba(0, 0, 0, 0.2)'; // Branco levemente transparente
+        ctx.lineWidth = 1;
+
+        // Desenha as linhas radiais
+        for (let i = 0; i < numLines; i++) {
+            const angle = (i / numLines) * 2 * Math.PI;
+            ctx.beginPath();
+            ctx.moveTo(centerX, centerY);
+            const endX = centerX + Math.cos(angle) * Math.max(canvas.width, canvas.height);
+            const endY = centerY + Math.sin(angle) * Math.max(canvas.width, canvas.height);
+            ctx.lineTo(endX, endY);
+            ctx.stroke();
+        }
+
+        // Desenha os anéis concêntricos
+        const maxRadius = Math.max(centerX, centerY);
+        for (let i = 1; i <= numRings; i++) {
+            const radius = (i / numRings) * maxRadius;
+            ctx.beginPath();
+            for (let j = 0; j <= numLines; j++) {
+                const angle = (j / numLines) * 2 * Math.PI;
+                const x = centerX + Math.cos(angle) * radius;
+                const y = centerY + Math.sin(angle) * radius;
+                
+                const prevAngle = ((j - 1) / numLines) * 2 * Math.PI;
+                const prevX = centerX + Math.cos(prevAngle) * radius;
+                const prevY = centerY + Math.sin(prevAngle) * radius;
+                
+                // Ponto de controle para a curva, para dar um efeito de "caimento"
+                const controlRadius = radius * 0.95;
+                const controlAngle = (j - 0.5) / numLines * 2 * Math.PI;
+                const controlX = centerX + Math.cos(controlAngle) * controlRadius;
+                const controlY = centerY + Math.sin(controlAngle) * controlRadius;
+
+                if (j === 0) {
+                    ctx.moveTo(x, y);
+                } else {
+                    ctx.quadraticCurveTo(controlX, controlY, x, y);
+                }
+            }
+            ctx.stroke();
+        }
+    }
+
+    /**
+     * Cria a criatura aranha.
+     * @param {number} size - Fator de escala para a aranha.
+     */
+    function setupSpider(size) {
+        var s = size;
+        // (x, y, angle, speed)
+        critter = new Creature(
+            window.innerWidth / 2,
+            window.innerHeight / 2,
+            0,
+            s * 0.65  // Velocidade aumentada em 30% (0.5 * 1.3)
+        );
+
+        // Abdômen
+        new Segment(critter, s * 10, Math.PI, 0.5, 1.5);
+
+        // Pernas
+        var legNum = 8;
+        var jointsPerLeg = 3;
+
+        for (var i = 0; i < legNum; i++) {
+            var side = (i % 2 === 0) ? 1 : -1; // 1 para um lado, -1 para o outro
+            var angleGroup = Math.floor(i / 2); // 0, 1, 2, 3 (pares da frente para trás)
+            
+            // Calcula o ângulo base para o par de pernas para espalhá-las
+            var baseAngle = (Math.PI / 2.5) * (angleGroup / 3 - 0.5);
+
+            var node = critter;
+            
+            // Cria os segmentos da perna
+            // (parent, size, angle, range, stiffness)
+            node = new Segment(node, s * 15, baseAngle + side * 1.4, 3.14, 1.2); // Segmento da coxa
+            node = new Segment(node, s * 15, side * 0.5, 2.5, 1.5);   // Segmento da canela
+            node = new Segment(node, s * 12, -side * 0.5, 2.5, 2);  // Segmento do pé
+            
+            // (end, length, speed, creature)
+            new LegSystem(node, jointsPerLeg, s * 19.5, critter); // Velocidade da perna aumentada em 30% (15 * 1.3)
+        }
+    }
+    
+    // --- Ponto de Entrada Principal ---
+    
+    // Cria a aranha com um tamanho específico
+    setupSpider(6);
+
+    // Loop de Animação
+    function animate() {
+        ctx.clearRect(0, 0, canvas.width, canvas.height);
+        
+        drawWebBackground();
+
+        critter.follow(Input.mouse.x, Input.mouse.y);
+        requestAnimationFrame(animate);
+    }
+
+    animate();
+
+  </script>
+</body>
+</html>
